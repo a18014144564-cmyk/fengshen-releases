@@ -1,0 +1,97 @@
+name: Mirror Release to Cloudflare R2
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to mirror (leave empty for latest release)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  mirror-r2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download release asset, upload to R2, and update Release Notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          if [[ -z "$TAG" ]]; then
+            TAG="$(gh api "repos/${{ github.repository }}/releases?per_page=5" --jq '.[0].tag_name // empty')"
+          fi
+          if [[ -z "$TAG" ]]; then
+            echo "No release tag found."
+            exit 1
+          fi
+          echo "=== Mirroring $TAG to R2 ==="
+
+          WORK_DIR="$(mktemp -d)"
+          ASSETS="$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[] | select(.name | test("\\.(apk|ipa|exe|dmg)$")) | .name')"
+          if [[ -z "$ASSETS" ]]; then
+            echo "No installer asset found in $TAG"
+            exit 0
+          fi
+
+          BLOCKS_FILE="$WORK_DIR/blocks.md"
+          : > "$BLOCKS_FILE"
+
+          while IFS= read -r ASSET; do
+            [[ -z "$ASSET" ]] && continue
+            case "$ASSET" in
+              *.apk) PLATFORM="android" ;;
+              *.ipa) PLATFORM="ios" ;;
+              *.exe) PLATFORM="windows" ;;
+              *.dmg) PLATFORM="macos" ;;
+              *) continue ;;
+            esac
+
+            gh release download "$TAG" --repo "${{ github.repository }}" --pattern "$ASSET" --dir "$WORK_DIR"
+            node scripts/upload-r2.mjs \
+              --file "$WORK_DIR/$ASSET" \
+              --tag "$TAG" \
+              --platform "$PLATFORM" \
+              --block-file "$WORK_DIR/block-$PLATFORM.md"
+            cat "$WORK_DIR/block-$PLATFORM.md" >> "$BLOCKS_FILE"
+            echo "" >> "$BLOCKS_FILE"
+          done <<< "$ASSETS"
+
+          EXISTING_BODY="$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq '.body // ""')"
+          EXISTING_FILE="$WORK_DIR/existing.md"
+          FINAL_FILE="$WORK_DIR/final.md"
+          printf '%s' "$EXISTING_BODY" > "$EXISTING_FILE"
+
+          node -e '
+            const fs = require("node:fs");
+            const existing = fs.readFileSync(process.argv[1], "utf8")
+              .replace(/^\uFEFF/, "")
+              .replace(/<!-- r2-mirror-start -->[\s\S]*?<!-- r2-mirror-end -->\s*/g, "")
+              .trim();
+            const block = fs.readFileSync(process.argv[2], "utf8").trim();
+            const merged = existing ? `${block}\n\n---\n\n${existing}\n` : `${block}\n`;
+            fs.writeFileSync(process.argv[3], merged, "utf8");
+          ' "$EXISTING_FILE" "$BLOCKS_FILE" "$FINAL_FILE"
+
+          gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file "$FINAL_FILE"
